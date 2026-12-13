@@ -1,4 +1,4 @@
-BuildVersion = "3.4.3.0"
+BuildVersion = "3.5.0.0"
 PluginInfo = {
 	-- Use a tilde (~) to seperate the name into a folder
     Name = "Radio Player v" .. BuildVersion, -- preferred format is "manufacturer~plugin name version"
@@ -604,6 +604,7 @@ for _, item in ipairs(receiverBindings) do
     if binding.Writable then
       pluginControl.EventHandler = function(source)
         if binding.Boolean then
+          if binding.Name == "enable" then searchRequestId = searchRequestId + 1 end
           receiverControl.Boolean = source.Boolean
         else
           receiverControl.Value = source.Value
@@ -1176,6 +1177,7 @@ function tuneStation(station)
     return false
   end
 
+  searchRequestId = searchRequestId + 1
   selectedreceiver["url"].String = station.url
   if selectedreceiver["enable"] then
     selectedreceiver["enable"].Boolean = true
@@ -1187,12 +1189,6 @@ function tuneStation(station)
   setNowPlayingFavicon(currentStation.favicon)
   syncIcy()
   return true
-end
-
-function selectStation(index)
-  if tuneStation(stations[index]) then
-    Controls.StrSearchResult.Value = index
-  end
 end
 
 local function refreshPresets()
@@ -1283,40 +1279,69 @@ end
 Controls.PresetData.EventHandler = loadPresets
 Controls.PresetStatus.String = "Save replaces the selected slot. Delete clears it without stopping playback."
 
-function funcGetRadio(requestId, tbl, code, data, err, headers)
-    print(string.format(
-        "HTTP response from '%s': Return Code=%i; Error=%s",
-        tbl.Url, code, err or "None"
-    ))
+local function decodeTable(data)
+    if type(data) ~= "string" then return nil end
+    local ok, value = pcall(rapidjson.decode, data)
+    if ok and type(value) == "table" then return value end
+end
 
-    if requestId ~= searchRequestId then
-        print("Ignoring stale radio search response")
-        return
-    end
-
-    if code ~= 200 then
-        Timer.CallAfter(funcSearchRadio, 1)
-        return
-    end
-
-    local radios = rapidjson.decode(data)
-    if not radios then return end
-
-    stations = {}
+local function showStations()
+    -- Clear previous result images
+    funcResetUI()
     local choices = {}
+
+    local faviconUrls = {}
+
+    -- Build UI choices and names first
+    for i, s in ipairs(stations) do
+        if i <= RESULT_COUNT then
+          s.displayName = formatStationName(s.name)
+          choices[i] = s.displayName
+
+          if s.favicon and s.favicon ~= "" then
+            faviconUrls[i] = s.favicon
+          else
+            faviconUrls[i] = ""
+          end
+
+        end
+    end
+
+    Controls.StrSearchResult.Choices = #choices > 0 and choices or { "No stations found" }
+
+    if #choices > 0 then
+        Controls.StrSearchResult.Value = 1
+    end
+
+    -- Queue artwork after results are filtered and named.
+    for i, favicon in ipairs(faviconUrls) do
+        setFaviconControl(i, favicon)
+    end
+end
+
+function funcGetRadio(requestId, tbl, code, data, err, headers)
+    if requestId ~= searchRequestId then return end
+    local radios = code == 200 and decodeTable(data)
+    stations = {}
+    if not radios then
+        funcResetUI()
+        Controls.StrSearchResult.Choices = { "Radio Browser unavailable" }
+        return
+    end
     local indexByUrl = {}
 
     for _, station in ipairs(radios) do
-        local name = station.name or "Unknown"
+        if type(station) ~= "table" then station = {} end
+        local name = type(station.name) == "string" and station.name or "Unknown"
         local url = station.url_resolved
         if type(url) ~= "string" or url == "" then url = station.url end
         local clickcount = tonumber(station.clickcount) or 0
         local votes = tonumber(station.votes) or 0
-        local favicon = station.favicon or ""
-        local codec = string.upper(station.codec or "")
+        local favicon = type(station.favicon) == "string" and station.favicon or ""
+        local codec = string.upper(tostring(station.codec))
 
         -- Preserve exact paths and query parameters: they can identify different streams.
-        if (codec == "MP3" or codec == "MPEG") and type(url) == "string" and url ~= "" then
+        if (codec == "MP3" or codec == "MPEG") and type(url) == "string" and icyUrl(url) then
             local index = indexByUrl[url]
             local existing = index and stations[index]
             if not existing or clickcount > existing.clickcount
@@ -1342,111 +1367,449 @@ function funcGetRadio(requestId, tbl, code, data, err, headers)
         return a.clickcount > b.clickcount
     end)
 
-    -- Clear previous result images
-    funcResetUI()
-
-    local faviconUrls = {}
-
-    -- Build UI choices and names first
-    for i, s in ipairs(stations) do
-        if i <= RESULT_COUNT then
-          s.displayName = formatStationName(s.name)
-          choices[i] = s.displayName
-
-          if s.favicon and s.favicon ~= "" then
-            faviconUrls[i] = s.favicon
-          else
-            faviconUrls[i] = ""
-          end
-
-        end
-    end
-
-    Controls.StrSearchResult.Choices = choices
-
-    if #choices > 0 then
-        Controls.StrSearchResult.Value = 1
-    end
-
-    -- Queue artwork after results are filtered and named.
-    for i, favicon in ipairs(faviconUrls) do
-        setFaviconControl(i, favicon)
-    end
+    showStations()
 end
 
-countryCodeByName = {}
+-- Directory data is local so TuneIn remains usable when Radio Browser is offline.
+-- TuneIn region IDs from Browse.ashx?id=r0 and its continent pages.
+local countries = {
+    AD = {"Andorra", 100290},
+    AE = {"United Arab Emirates", 100435},
+    AF = {"Afghanistan", 100287},
+    AG = {"Antigua and Barbuda"},
+    AI = {"Anguilla"},
+    AL = {"Albania", 100288},
+    AM = {"Armenia", 100295},
+    AO = {"Angola", 101220},
+    AQ = {"Antarctica"},
+    AR = {"Argentina", 100294},
+    AS = {"American Samoa", 101565},
+    AT = {"Austria", 101221},
+    AU = {"Australia", 101356},
+    AW = {"Aruba"},
+    AX = {"Åland Islands"},
+    AZ = {"Azerbaijan", 101222},
+    BA = {"Bosnia and Herzegovina", 100309},
+    BB = {"Barbados"},
+    BD = {"Bangladesh", 100301},
+    BE = {"Belgium", 100304},
+    BF = {"Burkina Faso", 100314},
+    BG = {"Bulgaria", 101225},
+    BH = {"Bahrain", 100300},
+    BI = {"Burundi"},
+    BJ = {"Benin", 100997},
+    BL = {"Saint Barthélemy"},
+    BM = {"Bermuda", 100306},
+    BN = {"Brunei Darussalam", 100313},
+    BO = {"Bolivia, Plurinational State of", 100308},
+    BQ = {"Bonaire, Sint Eustatius and Saba"},
+    BR = {"Brazil", 101223},
+    BS = {"Bahamas"},
+    BT = {"Bhutan"},
+    BV = {"Bouvet Island"},
+    BW = {"Botswana", 100310},
+    BY = {"Belarus", 100303},
+    BZ = {"Belize", 100305},
+    CA = {"Canada", 101227},
+    CC = {"Cocos (Keeling) Islands"},
+    CD = {"Congo, The Democratic Republic of the", 101627},
+    CF = {"Central African Republic", 100320},
+    CG = {"Congo", 100327},
+    CH = {"Switzerland", 100422},
+    CI = {"Côte d'Ivoire", 100330},
+    CK = {"Cook Islands", 100329},
+    CL = {"Chile", 101229},
+    CM = {"Cameroon", 101226},
+    CN = {"China", 100322},
+    CO = {"Colombia", 100325},
+    CR = {"Costa Rica", 101230},
+    CU = {"Cuba"},
+    CV = {"Cabo Verde", 101228},
+    CW = {"Curaçao"},
+    CX = {"Christmas Island"},
+    CY = {"Cyprus", 101231},
+    CZ = {"Czechia", 101232},
+    DE = {"Germany", 100346},
+    DJ = {"Djibouti"},
+    DK = {"Denmark", 101233},
+    DM = {"Dominica"},
+    DO = {"Dominican Republic"},
+    DZ = {"Algeria", 100289},
+    EC = {"Ecuador", 100335},
+    EE = {"Estonia", 101237},
+    EG = {"Egypt", 101236},
+    EH = {"Western Sahara"},
+    ER = {"Eritrea"},
+    ES = {"Spain", 100416},
+    ET = {"Ethiopia", 100339},
+    FI = {"Finland", 101239},
+    FJ = {"Fiji", 101238},
+    FK = {"Falkland Islands (Malvinas)", 100340},
+    FM = {"Micronesia, Federated States of"},
+    FO = {"Faroe Islands"},
+    FR = {"France", 101240},
+    GA = {"Gabon", 101241},
+    GB = {"United Kingdom", 101309},
+    GD = {"Grenada"},
+    GE = {"Georgia", 101435},
+    GF = {"French Guiana", 100343},
+    GG = {"Guernsey"},
+    GH = {"Ghana", 101243},
+    GI = {"Gibraltar"},
+    GL = {"Greenland", 100348},
+    GM = {"Gambia", 101242},
+    GN = {"Guinea", 100351},
+    GP = {"Guadeloupe"},
+    GQ = {"Equatorial Guinea", 100337},
+    GR = {"Greece", 101244},
+    GS = {"South Georgia and the South Sandwich Islands"},
+    GT = {"Guatemala", 100350},
+    GU = {"Guam", 100465},
+    GW = {"Guinea-Bissau", 101246},
+    GY = {"Guyana", 101247},
+    HK = {"Hong Kong", 100354},
+    HM = {"Heard Island and McDonald Islands"},
+    HN = {"Honduras", 100353},
+    HR = {"Croatia", 100331},
+    HT = {"Haiti"},
+    HU = {"Hungary", 101249},
+    ID = {"Indonesia", 100356},
+    IE = {"Ireland", 101252},
+    IL = {"Israel", 100358},
+    IM = {"Isle of Man"},
+    IN = {"India", 100355},
+    IO = {"British Indian Ocean Territory"},
+    IQ = {"Iraq", 101251},
+    IR = {"Iran, Islamic Republic of", 100357},
+    IS = {"Iceland", 101250},
+    IT = {"Italy", 100359},
+    JE = {"Jersey"},
+    JM = {"Jamaica"},
+    JO = {"Jordan", 100361},
+    JP = {"Japan", 101255},
+    KE = {"Kenya", 100363},
+    KG = {"Kyrgyzstan", 101257},
+    KH = {"Cambodia", 100317},
+    KI = {"Kiribati"},
+    KM = {"Comoros", 100326},
+    KN = {"Saint Kitts and Nevis"},
+    KP = {"Korea, Democratic People's Republic of"},
+    KR = {"Korea, Republic of", 100367},
+    KW = {"Kuwait", 101256},
+    KY = {"Cayman Islands"},
+    KZ = {"Kazakhstan", 100362},
+    LA = {"Lao People's Democratic Republic"},
+    LB = {"Lebanon", 100370},
+    LC = {"Saint Lucia"},
+    LI = {"Liechtenstein", 100373},
+    LK = {"Sri Lanka", 101296},
+    LR = {"Liberia", 100371},
+    LS = {"Lesotho"},
+    LT = {"Lithuania", 100374},
+    LU = {"Luxembourg", 101262},
+    LV = {"Latvia", 101259},
+    LY = {"Libya", 101261},
+    MA = {"Morocco", 101276},
+    MC = {"Monaco", 101274},
+    MD = {"Moldova, Republic of", 101273},
+    ME = {"Montenegro", 101358},
+    MF = {"Saint Martin (French part)"},
+    MG = {"Madagascar", 101264},
+    MH = {"Marshall Islands"},
+    MK = {"North Macedonia", 101263},
+    ML = {"Mali", 101267},
+    MM = {"Myanmar", 100382},
+    MN = {"Mongolia", 101275},
+    MO = {"Macao"},
+    MP = {"Northern Mariana Islands", 100481},
+    MQ = {"Martinique"},
+    MR = {"Mauritania"},
+    MS = {"Montserrat"},
+    MT = {"Malta", 101268},
+    MU = {"Mauritius", 101270},
+    MV = {"Maldives"},
+    MW = {"Malawi", 100376},
+    MX = {"Mexico", 101271},
+    MY = {"Malaysia", 101265},
+    MZ = {"Mozambique", 101277},
+    NA = {"Namibia", 100383},
+    NC = {"New Caledonia", 100387},
+    NE = {"Niger", 101280},
+    NF = {"Norfolk Island"},
+    NG = {"Nigeria", 101281},
+    NI = {"Nicaragua", 100388},
+    NL = {"Netherlands", 100385},
+    NO = {"Norway", 100392},
+    NP = {"Nepal", 101278},
+    NR = {"Nauru"},
+    NU = {"Niue"},
+    NZ = {"New Zealand", 101279},
+    OM = {"Oman", 101282},
+    PA = {"Panama", 101284},
+    PE = {"Peru", 101285},
+    PF = {"French Polynesia", 100344},
+    PG = {"Papua New Guinea"},
+    PH = {"Philippines", 100396},
+    PK = {"Pakistan", 101283},
+    PL = {"Poland", 100398},
+    PM = {"Saint Pierre and Miquelon", 100419},
+    PN = {"Pitcairn"},
+    PR = {"Puerto Rico"},
+    PS = {"Palestine, State of", 100393},
+    PT = {"Portugal", 101286},
+    PW = {"Palau"},
+    PY = {"Paraguay", 100395},
+    QA = {"Qatar", 100399},
+    RE = {"Réunion", 100400},
+    RO = {"Romania", 101287},
+    RS = {"Serbia", 101357},
+    RU = {"Russia", 100401},
+    RW = {"Rwanda", 101288},
+    SA = {"Saudi Arabia", 101291},
+    SB = {"Solomon Islands", 100413},
+    SC = {"Seychelles", 100408},
+    SD = {"Sudan", 101298},
+    SE = {"Sweden", 101300},
+    SG = {"Singapore", 101293},
+    SH = {"Saint Helena, Ascension and Tristan da Cunha"},
+    SI = {"Slovenia", 100411},
+    SJ = {"Svalbard and Jan Mayen"},
+    SK = {"Slovakia", 100410},
+    SL = {"Sierra Leone", 100409},
+    SM = {"San Marino"},
+    SN = {"Senegal", 101292},
+    SO = {"Somalia", 101294},
+    SR = {"Suriname", 101299},
+    SS = {"South Sudan"},
+    ST = {"Sao Tome and Principe", 100406},
+    SV = {"El Salvador", 100336},
+    SX = {"Sint Maarten (Dutch part)"},
+    SY = {"Syrian Arab Republic", 101301},
+    SZ = {"Eswatini"},
+    TC = {"Turks and Caicos Islands"},
+    TD = {"Chad", 100321},
+    TF = {"French Southern Territories"},
+    TG = {"Togo", 101305},
+    TH = {"Thailand", 101304},
+    TJ = {"Tajikistan"},
+    TK = {"Tokelau", 100427},
+    TL = {"Timor-Leste", 100334},
+    TM = {"Turkmenistan"},
+    TN = {"Tunisia", 101307},
+    TO = {"Tonga"},
+    TR = {"Turkey", 101308},
+    TT = {"Trinidad and Tobago"},
+    TV = {"Tuvalu"},
+    TW = {"Taiwan, Province of China", 101302},
+    TZ = {"Tanzania, United Republic of", 101303},
+    UA = {"Ukraine", 100434},
+    UG = {"Uganda", 100433},
+    UM = {"United States Minor Outlying Islands"},
+    US = {"United States", 100436},
+    UY = {"Uruguay", 101310},
+    UZ = {"Uzbekistan", 101311},
+    VA = {"Holy See (Vatican City State)", 101312},
+    VC = {"Saint Vincent and the Grenadines"},
+    VE = {"Venezuela, Bolivarian Republic of", 101313},
+    VG = {"Virgin Islands, British"},
+    VI = {"Virgin Islands, U.S."},
+    VN = {"Viet Nam", 101314},
+    VU = {"Vanuatu"},
+    WF = {"Wallis and Futuna", 100443},
+    WS = {"Samoa"},
+    XK = {"Kosovo", 102406},
+    YE = {"Yemen", 101315},
+    YT = {"Mayotte", 100379},
+    ZA = {"South Africa", 101295},
+    ZM = {"Zambia", 101316},
+    ZW = {"Zimbabwe", 101317},
+}
 
-function funcSearchRadio()
-    searchRequestId = searchRequestId + 1
-    local requestId = searchRequestId
-
-    local choices = {"Searching..."}
-    Controls.StrSearchResult.Choices = choices
-
-    local search = string.gsub(strSearch.String, " ", "+")
-    local countryCode = selectedCountryCode or "BE"
-    local countryFilter = ""
-    if countryCode and countryCode ~= "" then
-        countryFilter = "&countrycode=" .. countryCode
-    end
-
-    local url = string.format(
-        "https://de1.api.radio-browser.info/json/stations/search?name=%s%s&codec=mp3&limit=200&hidebroken=true&order=name",
-        search,
-        countryFilter
-    )
-
-    HttpClient.Get{
-        Url = url,
-        Timeout = 30,
-        EventHandler = function(tbl, code, data, err, headers)
-            funcGetRadio(requestId, tbl, code, data, err, headers)
-        end
-    }
-end
-
-function funcParceCountryCodes(tbl, code, data, err, headers)
-    print(string.format(
-        "HTTP response from '%s': Return Code=%i; Error=%s",
-        tbl.Url, code, err or "None"
-    ))
-
-    -- Failed requests (including offline/DNS failures) may have no body.
-    -- Keep the existing country selection until a valid response arrives.
-    if code ~= 200 or type(data) ~= "string" or data == "" then
-        return
-    end
-
-    local ok, countries = pcall(rapidjson.decode, data)
-    if not ok or type(countries) ~= "table" then
-        print("Ignoring invalid country list response")
-        return
-    end
-
+local function loadCountries()
     local choices = {}
-    countryCodeByName = {}
-
-    for _, country in ipairs(countries) do
-        if type(country) == "table" and country.name and country.iso_3166_1 then
-            table.insert(choices, country.name)
-            countryCodeByName[country.name] = country.iso_3166_1
-        end
+    countryCodeByName = { All = "" }
+    for iso, country in pairs(countries) do
+        choices[#choices + 1] = country[1]
+        countryCodeByName[country[1]] = iso
     end
-
     table.sort(choices)
     table.insert(choices, 1, "All")
-    countryCodeByName["All"] = ""
-
     Controls.Country_Code.Choices = choices
-    if countryCodeByName[Controls.Country_Code.String] == nil then
+    if not countryCodeByName[Controls.Country_Code.String] then
         Controls.Country_Code.String = "All"
     end
     selectedCountryCode = countryCodeByName[Controls.Country_Code.String]
 end
 
-function funcGetCountryCodes()
-  url = "https://de1.api.radio-browser.info/json/countries"
-  HttpClient.Get{Url = url, Timeout = 30, EventHandler = funcParceCountryCodes}
+local function cleanName(name)
+    return (name:gsub(" %b()$", ""):gsub(" %d%d%d?%.%d+$", ""))
+end
+
+local function compact(name)
+    return (name:lower():gsub("[%s%p]", ""))
+end
+
+local function searchBackup(requestId, query, iso, wanted)
+    local country = iso ~= "" and "&countrycode=" .. urlEncode(iso) or ""
+    local url = "https://de1.api.radio-browser.info/json/stations/search?name="
+        .. urlEncode(query) .. country .. "&codec=mp3&limit=200&hidebroken=true&order=name"
+    print("Radio Player: using Radio Browser")
+    HttpClient.Get{
+        Url = url, Timeout = 12,
+        EventHandler = function(tbl, code, data, err, headers)
+            if requestId ~= searchRequestId then return end
+            funcGetRadio(requestId, tbl, code, data, err, headers)
+            if not wanted then return end
+            -- Do not switch audio to an unrelated or ambiguous search result.
+            local match
+            for i, candidate in ipairs(stations) do
+                if compact(candidate.name) == compact(wanted) then
+                    if match then return end
+                    match = i
+                end
+            end
+            if match and match <= RESULT_COUNT then selectStation(match) end
+        end
+    }
+end
+
+local blockedUntil = 0
+local pages = {}
+local function tuneIn(path, requestId, done)
+    local now = os.time()
+    local cached = pages[path]
+    if cached and cached.expires > now then return done(cached.body) end
+    if now < blockedUntil then return done(nil) end
+    HttpClient.Get{
+        Url = "https://opml.radiotime.com/" .. path .. "&render=json",
+        Timeout = 8,
+        EventHandler = function(_, code, data, err, headers)
+            local reply = decodeTable(data)
+            local status = reply and type(reply.head) == "table" and tonumber(reply.head.status)
+            if code == 403 or code == 429 or status == 403 or status == 429 then
+                local retry = 0
+                for key, value in pairs(headers or {}) do
+                    if tostring(key):lower() == "retry-after" then
+                        retry = tonumber(type(value) == "table" and value[1] or value) or 0
+                    end
+                end
+                blockedUntil = os.time() + math.max(86400, retry)
+            end
+            if requestId ~= searchRequestId then return end
+            if code ~= 200 or status ~= 200 or type(reply.body) ~= "table" then
+                return done(nil)
+            end
+            if path:match("^Browse") then
+                -- Keep no more than six pages for the current country.
+                pages[path] = { body = reply.body, expires = os.time() + 86400 }
+            end
+            done(reply.body)
+        end
+    }
+end
+
+local function addResults(rows, results, seen, query)
+    local offset
+    for _, row in ipairs(rows) do
+        if type(row) == "table" then
+            if type(row.children) == "table" then
+                offset = addResults(row.children, results, seen, query) or offset
+            end
+            if type(row.URL) == "string" then
+                offset = tonumber(row.URL:match("[?&]offset=(%d+)")) or offset
+            end
+            local id = row.guide_id
+            if type(id) == "string" and id:match("^s%d+$") and not seen[id]
+                and row.type == "audio" and (not row.item or row.item == "station")
+                and type(row.text) == "string" and row.text ~= ""
+                and (tonumber(row.reliability) or 100) > 0 and row.is_available ~= false
+                and (not row.formats or tostring(row.formats):lower():find("mp3", 1, true)) then
+                local name = cleanName(row.text)
+                local key = compact(name)
+                local pos = key:find(query, 1, true)
+                if pos then
+                    seen[id] = true
+                    results[#results + 1] = {
+                        name = name, guide = id,
+                        favicon = type(row.image) == "string" and row.image:gsub("^http:", "https:") or "",
+                        rank = key == query and 0 or pos, order = #results + 1
+                    }
+                end
+            end
+        end
+    end
+    return offset
+end
+
+function funcSearchRadio()
+    searchRequestId = searchRequestId + 1
+    local requestId = searchRequestId
+    local query = strSearch.String
+    local iso = selectedCountryCode or ""
+    local region = countries[iso] and countries[iso][2]
+    stations = {}
+    funcResetUI()
+    Controls.StrSearchResult.Choices = { "Searching..." }
+    local results, seen = {}, {}
+    local function finish()
+        if #results == 0 then return searchBackup(requestId, query, iso) end
+        table.sort(results, function(a, b)
+            if a.rank == b.rank then return a.order < b.order end
+            return a.rank < b.rank
+        end)
+        stations = results
+        showStations()
+    end
+    if iso == "" then
+        return tuneIn("Search.ashx?query=" .. urlEncode(query), requestId, function(rows)
+            -- Global Search already applies TuneIn's aliases and relevance.
+            addResults(rows or {}, results, seen, "")
+            finish()
+        end)
+    end
+    if not region then return searchBackup(requestId, query, iso) end
+    local function browse(offset, page)
+        local path = "Browse.ashx?id=r" .. region .. "&filter=s:popular"
+        if offset > 0 then path = path .. "&offset=" .. offset end
+        tuneIn(path, requestId, function(rows)
+            local nextOffset = addResults(rows or {}, results, seen, compact(query))
+            if nextOffset and nextOffset > offset and page < 6
+                and (page == 1 or #results == 0) then
+                return browse(nextOffset, page + 1)
+            end
+            finish()
+        end)
+    end
+    browse(0, 1)
+end
+
+function selectStation(index)
+    local station = stations[index]
+    if not station then return end
+    searchRequestId = searchRequestId + 1
+    local requestId = searchRequestId
+    local iso = selectedCountryCode or ""
+    local function play()
+        if tuneStation(station) then Controls.StrSearchResult.Value = index end
+    end
+    if station.url then return play() end
+    tuneIn("Tune.ashx?id=" .. station.guide, requestId, function(rows)
+        local best, score = nil, -1
+        for _, stream in ipairs(rows or {}) do
+            if type(stream) == "table" and type(stream.url) == "string" and icyUrl(stream.url)
+                and (tonumber(stream.reliability) or 100) > 0 then
+                local codec = tostring(stream.media_type):lower()
+                if codec == "mp3" or codec == "mpeg" or codec == "audio/mpeg" then
+                    local priority = (stream.url:match("^https:") and 10000 or 0)
+                        + (tonumber(stream.bitrate) or 0)
+                    if priority > score then best, score = stream.url, priority end
+                end
+            end
+        end
+        if not best then return searchBackup(requestId, station.name, iso, station.name) end
+        station.url = best
+        play()
+    end)
 end
 
 strSearch.EventHandler = function()
@@ -1464,6 +1827,7 @@ Controls.Country_Code.EventHandler = function(ctrl)
     print("Selected country code: " .. tostring(selectedCountryCode))
 
     searchRequestId = searchRequestId + 1
+    stations, pages = {}, {}
     Controls.StrSearch.String = ""
     Controls.StrSearchResult.Choices = {}
     funcResetUI()
@@ -1509,7 +1873,7 @@ function funcRestoreNowPlaying(tbl, code, data, err, headers, streamUrl, revisio
         return
     end
 
-    local stations = rapidjson.decode(data)
+    local stations = decodeTable(data)
 
     if stations and stations[1] and stations[1].name then
         currentStation = { url = streamUrl, name = stations[1].name, favicon = stations[1].favicon or "" }
@@ -1554,7 +1918,7 @@ Controls.StrSearch.String = ""
 choices = {}
 Controls.StrSearchResult.Choices = choices
 
-funcGetCountryCodes()
+loadCountries()
 
 Timer.CallAfter(function()
     funcGetCurrentStation()

@@ -1,6 +1,6 @@
 -- Run from the repository root with Lua 5.3 or fengari.
 -- Q-SYS controls, HTTP, timers, and rapidjson are mocked; test in Designer too.
-local plugin = "Radio Url Search.qplug"
+local plugin = "Radio Player.qplug"
 local function copy(value)
     if type(value) ~= "table" then return value end
     local result = {}
@@ -68,7 +68,7 @@ end
 local a = { url = "https://radio.test/a", name = "Station A", favicon = "https://radio.test/a.png" }
 local b = { url = "https://radio.test/b", name = "Station B", favicon = "" }
 boot(10)
-assert(PluginInfo.Version == "3.4.1")
+assert(PluginInfo.Version == "3.5.0.0")
 assert(#Controls.PresetList.Choices == 10)
 assert(Controls.PresetRecall.IsDisabled)
 Controls.PresetSave.EventHandler()
@@ -327,6 +327,86 @@ for _, page in ipairs({1, #GetPages(Properties)}) do
 end
 print("PASS: native station text, quarter-width artwork, either-side selection, paired visibility and alignment")
 
+-- Directory integration with the same mock controls and HTTP queue.
+do
+    local function search(text)
+        Controls.StrSearch.String = text
+        funcSearchRadio()
+        return requests[#requests]
+    end
+    local function reply(request, body, code)
+        request.EventHandler(request, code or 200, json.encode(body), nil, {})
+    end
+    local function opml(rows)
+        return { head = { status = "200" }, body = rows }
+    end
+    local function station(id, name)
+        return { type = "audio", item = "station", guide_id = id, text = name, formats = "mp3" }
+    end
+    local function backup(name, path)
+        return { name = name, url = "https://radio.test/" .. path, codec = "MP3" }
+    end
+    boot(10)
+    assert(#requests == 0)
+    local stale = search("Rock & Jazz")
+    assert(stale.Url:find("query=Rock%20%26%20Jazz", 1, true))
+    local current = search("Willy")
+    reply(stale, {}, 503)
+    assert(#requests == 2)
+    reply(current, opml({ station("s1", "Willy"), station("s1", "Duplicate"), station("s2", "Other") }))
+    assert(#stations == 2 and #requests == 2)
+    selectStation(2)
+    local delayed = requests[#requests]
+    selectStation(1)
+    assert(requests[#requests].Url:find("Tune.ashx?id=s1", 1, true))
+    reply(requests[#requests], opml({
+        { media_type = "aac", url = "https://radio.test/aac" },
+        { media_type = "mp3", url = "http://radio.test/low" },
+        { media_type = "mp3", url = "https://radio.test/live" },
+    }))
+    reply(delayed, opml({}))
+    assert(#requests == 4 and selectedreceiver.url.String == "https://radio.test/live")
+    Controls.PresetSave.EventHandler()
+    assert(json.decode(Controls.PresetData.String)["1"].url == "https://radio.test/live")
+    selectStation(2)
+    reply(requests[#requests], opml({}))
+    assert(requests[#requests].Url:find("name=Other", 1, true))
+    reply(requests[#requests], { backup("Other", "a"), backup("Other", "b") })
+    assert(#stations == 2 and selectedreceiver.url.String == "https://radio.test/live")
+    reply(search("Rock"), opml({ station("s3", "Rock") }))
+    selectStation(1)
+    reply(requests[#requests], {}, 502)
+    reply(requests[#requests], { backup("Rock", "rock") })
+    assert(selectedreceiver.url.String == "https://radio.test/rock")
+    Controls.Country_Code.String = "Belgium"
+    Controls.Country_Code.EventHandler(Controls.Country_Code)
+    local first = search("radio2")
+    assert(first.Url:find("id=r100304", 1, true))
+    reply(first, opml({ station("s4", "VRT Radio 2 Limburg 97.9 (Adult Hits)"),
+        station("s5", "VRT Radio 1 94.2 (Talk)"), { URL = "https://example.test/?offset=26" } }))
+    assert(requests[#requests].Url:find("offset=26", 1, true))
+    reply(requests[#requests], opml({ station("s6", "VRT Radio 2 Relax") }))
+    assert(#stations == 2 and stations[1].name == "VRT Radio 2 Limburg")
+    local count = #requests
+    search("Radio 2")
+    assert(#requests == count and #stations == 2)
+    search("Missing")
+    assert(requests[#requests].Url:find("countrycode=BE", 1, true))
+    reply(requests[#requests], {}, 503)
+    assert(#requests == count + 1 and #stations == 0)
+    for _, code in ipairs({403, 429}) do
+        boot(10)
+        reply(search("Willy"), {}, code)
+        assert(requests[#requests].Url:find("radio-browser.info", 1, true))
+        assert(search("Studio Brussel").Url:find("radio-browser.info", 1, true))
+    end
+    boot(10)
+    local malformed = search("Bad data")
+    malformed.EventHandler(malformed, 200, "invalid", nil, {})
+    assert(#requests == 2 and requests[2].Url:find("radio-browser.info", 1, true))
+    print("PASS: TuneIn search, pagination, cache, resolution, stale requests, fallback and cooldown")
+end
+
 -- ICY metadata transport regression tests.
 boot(10)
 local duplicateResults = {
@@ -347,6 +427,9 @@ Controls.StrSearchResult.Value = 2
 Controls.StrSearchResult.EventHandler()
 assert(_Media_Stream_Receiver.url.String == "https://radio.test/live?variant=2")
 funcSearchRadio()
+local primary = requests[#requests]
+assert(primary.Url:find("Search.ashx", 1, true))
+primary.EventHandler(primary, 503, nil, "offline", {})
 assert(requests[#requests].Url:find("&codec=mp3", 1, true))
 print("PASS: URL deduplication, click/vote ranking, URL fallback, duplicate-name row selection")
 

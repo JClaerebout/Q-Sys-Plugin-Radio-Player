@@ -4,7 +4,7 @@
 
 The **Radio Player Q-SYS Plugin** searches online radio stations and plays the selected stream through its embedded Q-SYS Media Stream Receiver.
 
-The plugin uses the public Radio Browser API to retrieve countries and station results. It is designed as a simple operator tool for finding internet radio streams by country and station name directly inside Q-SYS.
+TuneIn is the default station directory. Radio Browser provides automatic fallback for failed or empty lookups. No Partner ID or API key is embedded.
 
 ---
 
@@ -42,9 +42,9 @@ Radio Player uses the embedded Q-SYS Media Stream Receiver. Its unnecessary `mod
 | Property | Value |
 | --- | --- |
 | Name | Radio Player |
-| Version | 3.4.3.0 |
+| Version | 3.5.0.0 |
 | Author | Jens Claerebout |
-| Protocol | HTTPS / Radio Browser API |
+| Protocol | HTTPS / TuneIn OPML and Radio Browser |
 | Embedded Q-SYS Component | Media Stream Receiver |
 
 ---
@@ -136,28 +136,19 @@ Now-playing artwork uses a 64 × 64 area spanning the station and song-title row
 
 ## Communication
 
-The plugin communicates with Radio Browser using HTTPS requests.
+### TuneIn (primary)
 
-### Endpoints Used
+- **All** uses `https://opml.radiotime.com/Search.ashx` with the encoded station name.
+- **Country** uses `Browse.ashx` with the corresponding TuneIn region. The plugin checks the first two popular pages and continues up to six pages if there are no matches. It caches pages for 24 hours in memory until a country change or restart. This bounded search can miss less popular stations.
+- Selecting a result uses `Tune.ashx` to resolve its guide ID. The plugin prefers HTTPS and then the highest advertised bitrate among usable MP3 streams. Saving a preset stores the direct URL, name and logo as before.
 
-| Endpoint | Method | Purpose |
-| --- | --- | --- |
-| `https://de1.api.radio-browser.info/json/countries` | GET | Retrieve available countries |
-| `https://de1.api.radio-browser.info/json/stations/search` | GET | Search stations by name and country code |
-| `https://de1.api.radio-browser.info/json/stations/byurl` | GET | Resolve the current stream URL back to a station name |
+### Automatic fallback
 
-### Station Search
+A failed request, malformed response, empty MP3 result set or unmapped country triggers a single search on `https://de1.api.radio-browser.info/json/stations/search`. Radio Browser keeps the same name and country filters, hides broken stations and ranks distinct MP3 URLs by clicks. A failed backup request ends the search.
 
-Searches are sent with:
+If TuneIn cannot resolve a selected station, the backup search uses that station's name. Only a unique normalized name match in the visible results starts automatically. Otherwise select an alternative from the list. An outage after the receiver accepts a URL does not trigger a station change.
 
-- station name from `StrSearch`
-- selected country code from `Country_Code`
-- up to the configured number of displayed results, selected from a larger API response
-- broken stations hidden
-- MP3 codec requested with `codec=mp3`
-- duplicate resolved stream URLs merged, keeping the highest click count and then highest votes; empty resolved URLs fall back to the original URL
-- different stream URLs retained even when station names match; URL paths and query parameters are preserved
-- displayed results ranked by Radio Browser click count
+HTTP or API 403 and 429 suspend new TuneIn calls for at least 24 hours in this running plugin instance. A longer numeric Retry-After extends this period. Cached pages can still be displayed. The existing startup URL lookup uses Radio Browser's `/json/stations/byurl` endpoint.
 
 ---
 
@@ -170,7 +161,7 @@ When the plugin starts:
 - it loads the `rapidjson` module
 - connects to the embedded Media Stream Receiver
 - lists the Core's available network interfaces
-- loads the Radio Browser country list
+- loads the built-in country list without a network request
 
 ### Country Selection
 
@@ -182,7 +173,7 @@ Changing the selected country:
 
 ### Search Behavior
 
-Typing in the search field triggers a Radio Browser station search. While searching, the results list temporarily shows `Searching...`.
+Typing in the search field starts a directory search. While searching, the results list temporarily shows `Searching...`.
 
 When results are returned:
 
@@ -238,7 +229,7 @@ For existing UCIs, replace `NowPlayingFavicon` with `StationLogo` and use a butt
 
 ## Notes
 
-- An internet connection is required for Radio Browser API access
+- Internet access is required for station lookups and streaming
 - The plugin uses the `de1.api.radio-browser.info` Radio Browser server
 - Country selection defaults to `All`
 - The Media Stream Receiver is embedded in the plugin and does not need to be added separately
@@ -258,6 +249,11 @@ For existing UCIs, replace `NowPlayingFavicon` with `StationLogo` and use a butt
 ---
 
 ## Changelog
+
+### 3.5.0.0
+
+- Added TuneIn search, country browsing and on-demand MP3 resolution with automatic Radio Browser fallback.
+- Removed the unlimited search retry loop and protected playback against delayed directory responses.
 
 ### 3.4.3.0 - 2026-11-02
 
